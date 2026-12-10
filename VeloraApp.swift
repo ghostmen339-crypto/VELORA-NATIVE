@@ -22,6 +22,19 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     private let analysisOutput = AVCaptureVideoDataOutput()
     private let analysisQueue = DispatchQueue(label: "velora.analysis")
     private var lastAnalysis = 0.0
+    private var lastHistogram = 0.0
+    private var histogramEnabled = false
+    private var tracker: VNTrackObjectRequest?
+    private var sequence = VNSequenceRequestHandler()
+    private var goalOffset = CGPoint.zero
+    private var targetLost = false
+    private var lastPoint: CGPoint?
+    private var lastGood = false
+    @Published var frameAspect: CGFloat = 0.75
+    @Published var steadyShot = true
+    @Published var brightWarning = false
+    private var lastControl = 0.0
+    private var pendingControl: DispatchWorkItem?
     private var analysisEnabled = false
     @Published var aiAvailable = false
     @Published var advice = "Анализ кадра…"
@@ -44,53 +57,93 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     @Published var histogram = Array(repeating: 0.0, count: 16)
     private var manualExposure = false
     private var manualLens = false
+    private func resetTracking() {
+        tracker = nil; sequence = VNSequenceRequestHandler(); targetLost = false
+        lastPoint = nil; lastGood = false; lastAnalysis = 0
+    }
     func enableAI(_ enabled: Bool) {
-        analysisQueue.async { self.analysisEnabled = enabled }
-        if !enabled { target = nil; balanced = false }
+        analysisQueue.async { self.analysisEnabled = enabled; self.resetTracking() }
+        target = nil; balanced = false; advice = "Поиск композиции…"; arrow = "viewfinder"
+    }
+    func enableHistogram(_ enabled: Bool) { analysisQueue.async { self.histogramEnabled = enabled } }
+    func newTarget() {
+        target = nil; balanced = false; advice = "Поиск композиции…"; arrow = "viewfinder"
+        analysisQueue.async { self.resetTracking() }
+    }
+    func applyLive(_ action: @escaping () -> Void) {
+        pendingControl?.cancel()
+        let now = CACurrentMediaTime()
+        if now - lastControl >= 0.08 { lastControl = now; action(); return }
+        let work = DispatchWorkItem { [weak self] in self?.lastControl = CACurrentMediaTime(); action() }
+        pendingControl = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: work)
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        guard analysisEnabled || histogramEnabled, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let now = CACurrentMediaTime()
-        guard now - lastAnalysis > 0.5, let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard now - lastAnalysis >= 0.18 else { return }
         lastAnalysis = now
-        var bins = Array(repeating: 0.0, count: 16)
-        if CVPixelBufferIsPlanar(buffer) {
-            CVPixelBufferLockBaseAddress(buffer, .readOnly)
-            if let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) {
-                let p = base.assumingMemoryBound(to: UInt8.self)
-                let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0), stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
-                for y in Swift.stride(from: 0, to: h, by: 12) {
-                    for x in Swift.stride(from: 0, to: w, by: 12) { bins[Int(p[y * stride + x]) / 16] += 1 }
+        let aspect = CGFloat(CVPixelBufferGetWidth(buffer)) / CGFloat(max(1,CVPixelBufferGetHeight(buffer)))
+        if now - lastHistogram >= 0.65 {
+            lastHistogram = now
+            var bins = Array(repeating: 0.0, count: 16)
+            if CVPixelBufferIsPlanar(buffer) {
+                CVPixelBufferLockBaseAddress(buffer, .readOnly)
+                if let base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) {
+                    let p = base.assumingMemoryBound(to: UInt8.self)
+                    let w = CVPixelBufferGetWidthOfPlane(buffer, 0), h = CVPixelBufferGetHeightOfPlane(buffer, 0), stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+                    for y in Swift.stride(from: 0, to: h, by: 24) { for x in Swift.stride(from: 0, to: w, by: 24) { bins[Int(p[y * stride + x]) / 16] += 1 } }
                 }
+                CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
             }
-            CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            let peak = max(1, bins.max() ?? 1), normalized = bins.map { $0 / peak }
+            let bright = bins[15] / max(1, bins.reduce(0,+)) > 0.18
+            DispatchQueue.main.async { self.histogram = normalized; self.frameAspect = aspect; self.brightWarning = bright }
         }
-        let total = max(1, bins.reduce(0,+)), peak = max(1, bins.max() ?? 1)
-        let normalized = bins.map { $0 / peak }
-        DispatchQueue.main.async { self.histogram = normalized }
-        guard analysisEnabled else { return }
-        let face = VNDetectFaceRectanglesRequest()
-        let salient = VNGenerateAttentionBasedSaliencyImageRequest()
-        let horizon = VNDetectHorizonRequest()
-        let handler = VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up, options: [:])
-        do { try handler.perform([face, salient, horizon]) } catch { return }
-        let rect = face.results?.max(by: { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height })?.boundingBox ?? salient.results?.first?.salientObjects?.first?.boundingBox
-        var hint = "Ищем главный объект", symbol = "viewfinder", good = false
-        var point: CGPoint? = nil
-        if let r = rect {
-            let x = r.midX, y = 1 - r.midY
-            let tx: CGFloat = x < 0.5 ? 1.0/3.0 : 2.0/3.0
-            let ty: CGFloat = 1.0/3.0
-            point = CGPoint(x: tx, y: ty)
-            if abs(x-tx) > 0.08 { hint = x > tx ? "Поверни камеру вправо" : "Поверни камеру влево"; symbol = x > tx ? "arrow.right" : "arrow.left" }
-            else if abs(y-ty) > 0.12 { hint = y > ty ? "Опусти камеру" : "Подними камеру"; symbol = y > ty ? "arrow.down" : "arrow.up" }
-            else if r.width < 0.15 { hint = "Попробуй приблизить объект"; symbol = "plus.magnifyingglass" }
-            else if r.width > 0.85 { hint = "Попробуй уменьшить зум"; symbol = "minus.magnifyingglass" }
-            else { hint = "Композиция сбалансирована"; symbol = "checkmark.circle"; good = true }
+        guard analysisEnabled, !targetLost else { return }
+        if tracker == nil {
+            let face = VNDetectFaceRectanglesRequest()
+            let salient = VNGenerateAttentionBasedSaliencyImageRequest()
+            let handler = VNImageRequestHandler(cvPixelBuffer: buffer, orientation: .up, options: [:])
+            do { try handler.perform([face, salient]) } catch { loseTarget(); return }
+            let rect = face.results?.max(by: { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height })?.boundingBox ?? salient.results?.first?.salientObjects?.first?.boundingBox
+            guard let r = rect, r.width > 0.025, r.height > 0.025 else { loseTarget(); return }
+            // Keep the initial composition offset; do not choose a new third every frame.
+            let third: CGFloat = r.midX < 0.5 ? 1.0/3.0 : 2.0/3.0
+            goalOffset = CGPoint(x: third - 0.5, y: -1.0/6.0)
+            let req = VNTrackObjectRequest(detectedObjectObservation: VNDetectedObjectObservation(boundingBox: r))
+            req.trackingLevel = .fast
+            tracker = req
+            do { try sequence.perform([req], on: buffer, orientation: .up) } catch { loseTarget(); return }
+            publishTarget(r, aspect: aspect)
+            return
         }
-        if let a = horizon.results?.first?.angle, abs(a) > 0.07 { hint = "Выровняй горизонт"; symbol = "rotate.right"; good = false }
-        if bins[15] / total > 0.18 { hint = "Яркие области: попробуй снизить EV"; symbol = "sun.max"; good = false }
+        guard let req = tracker else { return }
+        do { try sequence.perform([req], on: buffer, orientation: .up) } catch { loseTarget(); return }
+        guard let result = req.results?.first as? VNDetectedObjectObservation, result.confidence >= 0.45 else { loseTarget(); return }
+        req.inputObservation = result
+        publishTarget(result.boundingBox, aspect: aspect)
+    }
+    private func loseTarget() {
+        targetLost = true; tracker = nil; lastPoint = nil; lastGood = false
+        DispatchQueue.main.async { self.target = nil; self.balanced = false; self.arrow = "viewfinder"; self.advice = "Цель потеряна — нажми ↻" }
+    }
+    private func publishTarget(_ r: CGRect, aspect: CGFloat) {
+        let raw = CGPoint(x: r.midX - goalOffset.x, y: 1-r.midY - goalOffset.y)
+        let point = lastPoint.map { CGPoint(x: $0.x + (raw.x-$0.x)*0.7, y: $0.y + (raw.y-$0.y)*0.7) } ?? raw
+        lastPoint = point
+        let dx = raw.x-0.5, dy = raw.y-0.5
+        let good = abs(dx) < 0.045 && abs(dy) < 0.045
+        let buzz = good && !lastGood; lastGood = good
+        var hint = "Композиция готова", symbol = "checkmark.circle"
+        if !good {
+            if abs(dx) > abs(dy) { hint = dx > 0 ? "Поверни вправо" : "Поверни влево"; symbol = dx > 0 ? "arrow.right" : "arrow.left" }
+            else { hint = dy > 0 ? "Опусти камеру" : "Подними камеру"; symbol = dy > 0 ? "arrow.down" : "arrow.up" }
+        } else if r.width < 0.12 { hint = "Можно попробовать приблизить"; symbol = "plus.magnifyingglass" }
+        else if r.width > 0.85 { hint = "Можно попробовать отойти"; symbol = "minus.magnifyingglass" }
         DispatchQueue.main.async {
-            self.advice = hint; self.arrow = symbol; self.target = point; self.balanced = good
+            self.frameAspect = aspect; self.target = point; self.advice = hint; self.arrow = symbol; self.balanced = good
+            if buzz { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
         }
     }
     func setWhiteBalance() {
@@ -127,6 +180,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
         }
     }
     func resetAuto() {
+        pendingControl?.cancel()
         queue.async {
             guard let d = self.input?.device else { return }
             do {
@@ -174,7 +228,9 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                     self.session.commitConfiguration(); self.report("Камера недоступна"); return
                 }
                 self.session.addOutput(self.output)
+                self.output.maxPhotoQualityPrioritization = .quality
                 self.analysisOutput.alwaysDiscardsLateVideoFrames = true
+                self.analysisOutput.automaticallyConfiguresOutputBufferDimensions = true
                 self.analysisOutput.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange]
                 if self.session.canAddOutput(self.analysisOutput) {
                     self.session.addOutput(self.analysisOutput)
@@ -236,11 +292,12 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
                 self.exposure = Double(d.exposureTargetBias); self.hasEV = self.maxEV > self.minEV
                 self.ready = true
             }
+            analysisQueue.async { self.resetTracking() }
             return true
         } catch { report(error.localizedDescription); return false }
     }
-    func select(_ lens: Lens) { queue.async { self.change(lens) } }
-    func flip() { let target = !front; queue.async { self.discover(front: target) } }
+    func select(_ lens: Lens) { newTarget(); queue.async { self.change(lens) } }
+    func flip() { newTarget(); let target = !front; queue.async { self.discover(front: target) } }
     func setZoom(_ value: Double) {
         zoom = value
         queue.async {
@@ -271,6 +328,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
     func capture() {
         guard ready && !busy else { return }; busy = true
         let mirrorPhoto = mirror
+        let preferQuality = steadyShot
         queue.async {
             guard self.session.isRunning, self.input != nil else { DispatchQueue.main.async { self.busy = false }; return }
             if let c = self.output.connection(with: .video), c.isVideoMirroringSupported {
@@ -278,6 +336,7 @@ final class Camera: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate, A
             }
             let settings = AVCapturePhotoSettings()
             settings.maxPhotoDimensions = self.output.maxPhotoDimensions
+            settings.photoQualityPrioritization = preferQuality ? self.output.maxPhotoQualityPrioritization : .speed
             self.output.capturePhoto(with: settings, delegate: self)
         }
     }
@@ -314,7 +373,10 @@ struct Preview: UIViewRepresentable {
     }
     func updateUIView(_ v: PreviewView, context: Context) {
         context.coordinator.parent = self
-        if let c = v.preview.connection, c.isVideoOrientationSupported { c.videoOrientation = .portrait }
+        if let c = v.preview.connection {
+            if c.isVideoOrientationSupported { c.videoOrientation = .portrait }
+            if c.isVideoStabilizationSupported && c.preferredVideoStabilizationMode != .standard { c.preferredVideoStabilizationMode = .standard }
+        }
     }
     func makeCoordinator() -> Coordinator { Coordinator(self) }
     final class Coordinator: NSObject {
@@ -330,16 +392,30 @@ final class LevelSensor: ObservableObject {
     private let motion = CMMotionManager()
     @Published var angle = 0.0
     @Published var valid = false
+    @Published var shaky = false
+    private var filtered: Double?
+    private var movement = 0.0
     func start() {
-        guard motion.isDeviceMotionAvailable else { return }
-        motion.deviceMotionUpdateInterval = 0.1
+        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
+        motion.deviceMotionUpdateInterval = 1.0/30.0
         motion.startDeviceMotionUpdates(to: .main) { [weak self] m, _ in
-            guard let g = m?.gravity else { return }
-            self?.valid = hypot(g.x,g.y) > 0.25
-            self?.angle = atan2(g.x,-g.y) * 180 / .pi
+            guard let self, let m else { return }
+            let g = m.gravity, r = m.rotationRate, a = m.userAcceleration
+            let valid = hypot(g.x,g.y) > 0.25
+            if self.valid != valid { self.valid = valid }
+            let raw = atan2(g.x,-g.y) * 180 / .pi
+            if let prev = self.filtered {
+                let delta = (raw-prev+540).truncatingRemainder(dividingBy:360)-180
+                self.filtered = prev + delta*0.16
+            } else { self.filtered = raw }
+            if let f = self.filtered, abs(f-self.angle) > 0.12 { self.angle = f }
+            let magnitude = sqrt(r.x*r.x+r.y*r.y+r.z*r.z) + 2*sqrt(a.x*a.x+a.y*a.y+a.z*a.z)
+            self.movement = self.movement*0.82 + magnitude*0.18
+            let shaky = self.shaky ? self.movement > 0.15 : self.movement > 0.28
+            if self.shaky != shaky { self.shaky = shaky }
         }
     }
-    func stop() { motion.stopDeviceMotionUpdates() }
+    func stop() { motion.stopDeviceMotionUpdates(); filtered = nil }
 }
 struct ContentView: View {
     @StateObject private var camera = Camera()
@@ -347,6 +423,7 @@ struct ContentView: View {
     @State private var showLevel = true
     @State private var ai = false
     @State private var pro = false
+    @State private var parameter = "ISO"
     @State private var grid = false
     @State private var settings = false
     @State private var focus: CGPoint?
@@ -360,7 +437,7 @@ struct ContentView: View {
                     Text("VELORA").font(.system(size: 19, weight: .light)).tracking(5)
                     Spacer()
                     Button { ai.toggle(); camera.enableAI(ai) } label: { Text("AI").font(.caption.bold()).foregroundStyle(ai ? mint : .white) }.disabled(!camera.aiAvailable)
-                    Button { pro = true } label: { Text("PRO").font(.caption.bold()).foregroundStyle(mint) }
+                    Button { pro.toggle(); camera.enableHistogram(pro) } label: { Text("PRO").font(.caption.bold()).foregroundStyle(pro ? mint : .white) }
                     Button { grid.toggle() } label: { Image(systemName: "grid").foregroundStyle(grid ? mint : .white) }
                     Button { settings.toggle() } label: { Image(systemName: "slider.horizontal.3") }
                 }.padding(.horizontal, 22).padding(.vertical, 10)
@@ -379,9 +456,18 @@ struct ContentView: View {
                             Rectangle().fill(abs(level.angle) < 2 ? mint : Color.white.opacity(0.65)).frame(width: 90,height: 2).rotationEffect(.degrees(-level.angle)).position(x: geo.size.width/2,y:geo.size.height*0.52).allowsHitTesting(false)
                         }
                         if ai {
-                            if let p = camera.target { Circle().stroke(camera.balanced ? mint : .white,lineWidth: 2).frame(width: 28,height: 28).position(x:p.x*geo.size.width,y:p.y*geo.size.height).allowsHitTesting(false) }
-                            VStack { HStack { Image(systemName:camera.arrow); Text(camera.advice).font(.caption) }.padding(10).background(.black.opacity(0.75),in: Capsule()).foregroundStyle(camera.balanced ? mint : .white); Spacer() }.padding(12).allowsHitTesting(false)
+                            Image(systemName: "plus").font(.system(size: 22, weight: .light)).foregroundStyle(.white).position(x: geo.size.width/2,y:geo.size.height/2).allowsHitTesting(false)
+                            if let p = camera.target {
+                                let w = max(geo.size.width, geo.size.height * camera.frameAspect)
+                                let h = w / max(0.01,camera.frameAspect)
+                                let x = geo.size.width/2 + (p.x-0.5)*w
+                                let y = geo.size.height/2 + (p.y-0.5)*h
+                                Circle().stroke(camera.balanced ? mint : .yellow,lineWidth: 2).frame(width: 32,height: 32).position(x:min(max(18,x),max(18,geo.size.width-18)),y:min(max(18,y),max(18,geo.size.height-18))).animation(.linear(duration:0.15),value:p).allowsHitTesting(false)
+                            }
+                            VStack(spacing:4) { HStack { Image(systemName:camera.arrow); Text(camera.advice).font(.caption) }.padding(10).background(.black.opacity(0.75),in: Capsule()).foregroundStyle(camera.balanced ? mint : .white); if camera.brightWarning { Text("Яркие области — проверь EV").font(.caption2).padding(5).background(.black.opacity(0.65),in:Capsule()) }; Spacer() }.padding(12).allowsHitTesting(false)
                         }
+                        if ai { VStack { Spacer(); HStack { Spacer(); Button { camera.newTarget() } label: { Image(systemName: "arrow.clockwise").padding(12).background(.black.opacity(0.7),in:Circle()) } } }.padding(10) }
+                        if level.shaky && camera.steadyShot { VStack { Spacer(); Text("Удерживай телефон ровно").font(.caption2.bold()).padding(8).background(.black.opacity(0.7),in:Capsule()); }.padding(.bottom,12).allowsHitTesting(false) }
                         if let focus { RoundedRectangle(cornerRadius: 6).stroke(mint,lineWidth: 1.5).frame(width: 64,height:64).position(focus).allowsHitTesting(false) }
                         if !camera.ready { ProgressView().tint(mint) }
                     }.clipShape(RoundedRectangle(cornerRadius: 18))
@@ -391,7 +477,8 @@ struct ContentView: View {
                         Button { camera.select(lens) } label: { Text(lens.title).font(.system(size: 15,weight: .semibold)).frame(width: 48,height:48).background(camera.selected == lens.id ? mint : Color.white.opacity(0.12),in: Circle()).foregroundStyle(camera.selected == lens.id ? .black : .white) }.disabled(camera.busy)
                     }
                 }
-                if settings {
+                if pro { proPanel }
+                if settings && !pro {
                     VStack(alignment: .leading, spacing: 6) {
                         if camera.maxZoom > 1 { Text("Приближение • \(camera.zoom, specifier: "%.1f")×").font(.caption); Slider(value: Binding(get:{camera.zoom},set:{camera.setZoom($0)}),in:1...camera.maxZoom).tint(mint) }
                         if camera.hasEV { Text("Экспозиция • \(camera.exposure, specifier: "%+.1f") EV").font(.caption); Slider(value: Binding(get:{camera.exposure},set:{camera.setEV($0)}),in:camera.minEV...camera.maxEV).tint(mint) }
@@ -412,41 +499,42 @@ struct ContentView: View {
                 }
             }
         }.onAppear { camera.start(); level.start() }.onDisappear { camera.stop(); level.stop() }
-        .sheet(isPresented: $pro) {
-            NavigationStack {
-                Form {
-                    Section("Профессиональная камера") {
-                        Toggle("Электронный горизонт",isOn:$showLevel)
-                        Toggle("Зеркальное селфи",isOn:$camera.mirror)
-                        Button("Вернуть автоматические настройки") { camera.resetAuto() }
-                    }
-                    if camera.canWB {
-                        Section("Баланс белого") {
-                            Text("Температура: \(Int(camera.temperature)) K")
-                            Slider(value:$camera.temperature,in:2500...9000,onEditingChanged:{ if !$0 { camera.setWhiteBalance() } })
-                            Text("Оттенок: \(Int(camera.tint))")
-                            Slider(value:$camera.tint,in:-100...100,onEditingChanged:{ if !$0 { camera.setWhiteBalance() } })
-                        }
-                    }
-                    if camera.canISO {
-                        Section("Ручная экспозиция") {
-                            Text("ISO \(Int(camera.iso))")
-                            Slider(value:$camera.iso,in:camera.isoLow...camera.isoHigh,onEditingChanged:{ if !$0 { camera.setManualExposure() } })
-                            Text("Выдержка: \(pow(2.0,-camera.shutter),specifier:"%.4f") с")
-                            Slider(value:$camera.shutter,in:camera.shutterLow...camera.shutterHigh,onEditingChanged:{ if !$0 { camera.setManualExposure() } })
-                        }
-                    }
-                    if camera.canFocus {
-                        Section("Ручной фокус") {
-                            Slider(value:$camera.manualFocus,in:0...1,onEditingChanged:{ if !$0 { camera.setManualFocus() } })
-                        }
-                    }
-                    Section("Гистограмма яркости") {
-                        HStack(alignment:.bottom,spacing:3) { ForEach(0..<camera.histogram.count,id:\.self) { i in Rectangle().fill(mint).frame(height:max(1,CGFloat(camera.histogram[i])*65)) } }.frame(height:70,alignment:.bottom)
-                    }
-                }.navigationTitle("VELORA PRO").toolbar { ToolbarItem(placement:.confirmationAction) { Button("Готово") { pro = false } } }
-            }.preferredColorScheme(.dark)
-        }
         .alert("VELORA",isPresented:Binding(get:{ !camera.message.isEmpty },set:{ if !$0 { camera.message = "" } })) { Button("OK") { camera.message = "" } } message: { Text(camera.message) }
     }
+    private var proPanel: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 4) {
+                ForEach(["ISO","S","WB","TINT","MF","MORE"],id: \.self) { name in
+                    Button { parameter = name } label: { Text(name).font(.caption2.bold()).frame(maxWidth:.infinity).padding(.vertical,8).background(parameter == name ? mint.opacity(0.22) : Color.white.opacity(0.06),in:RoundedRectangle(cornerRadius:7)).foregroundStyle(parameter == name ? mint : .white) }
+                }
+            }
+            switch parameter {
+            case "ISO":
+                if camera.canISO { liveSlider("ISO \(Int(camera.iso))",value:$camera.iso,range:camera.isoLow...camera.isoHigh,action:camera.setManualExposure) } else { Text("ISO недоступно").font(.caption) }
+            case "S":
+                if camera.canISO { liveSlider("Выдержка \(String(format:"%.4f",pow(2.0,-camera.shutter))) с",value:$camera.shutter,range:camera.shutterLow...camera.shutterHigh,action:camera.setManualExposure) } else { Text("Выдержка недоступна").font(.caption) }
+            case "WB":
+                if camera.canWB { liveSlider("Баланс белого \(Int(camera.temperature)) K",value:$camera.temperature,range:2500...9000,action:camera.setWhiteBalance) } else { Text("WB недоступен").font(.caption) }
+            case "TINT":
+                if camera.canWB { liveSlider("Оттенок \(Int(camera.tint))",value:$camera.tint,range:-100...100,action:camera.setWhiteBalance) } else { Text("Оттенок недоступен").font(.caption) }
+            case "MF":
+                if camera.canFocus { liveSlider("Фокус \(String(format:"%.2f",camera.manualFocus))",value:$camera.manualFocus,range:0...1,action:camera.setManualFocus) } else { Text("Ручной фокус недоступен").font(.caption) }
+            default:
+                HStack { Button(showLevel ? "Уровень ✓" : "Уровень") { showLevel.toggle() }; Spacer(); Button(camera.mirror ? "Зеркало ✓" : "Зеркало") { camera.mirror.toggle() }; Spacer(); Button(camera.steadyShot ? "Качество ✓" : "Качество") { camera.steadyShot.toggle() } }.font(.caption2).padding(.vertical,8)
+            }
+            HStack {
+                Button("AUTO") { camera.resetAuto() }.font(.caption.bold()).foregroundStyle(mint)
+                Spacer()
+                HStack(alignment:.bottom,spacing:2) { ForEach(0..<camera.histogram.count,id:\.self) { i in Rectangle().fill(mint.opacity(0.8)).frame(width:4,height:max(1,CGFloat(camera.histogram[i])*22)) } }.frame(height:22,alignment:.bottom)
+                Spacer(); Button("Закрыть") { pro = false; camera.enableHistogram(false) }.font(.caption)
+            }
+        }.padding(8).background(Color.white.opacity(0.06),in:RoundedRectangle(cornerRadius:12)).padding(.horizontal,12)
+    }
+    private func liveSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>, action: @escaping () -> Void) -> some View {
+        VStack(spacing:2) {
+            Text(title).font(.caption.monospacedDigit())
+            Slider(value:Binding(get:{value.wrappedValue},set:{ value.wrappedValue = $0; camera.applyLive(action) }),in:range).tint(mint)
+        }
+    }
+
 }
