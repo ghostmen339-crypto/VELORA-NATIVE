@@ -41,6 +41,8 @@ jobs:
                   PRODUCT_BUNDLE_IDENTIFIER: com.velora.native
                   GENERATE_INFOPLIST_FILE: YES
                   INFOPLIST_KEY_CFBundleDisplayName: VELORA
+                  INFOPLIST_KEY_NSCameraUsageDescription: "VELORA needs camera access to take photos."
+                  INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "VELORA needs permission to save photos."
                   INFOPLIST_KEY_UILaunchScreen_Generation: YES
                   MARKETING_VERSION: "0.1"
                   CURRENT_PROJECT_VERSION: "1"
