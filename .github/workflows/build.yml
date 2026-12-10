@@ -49,8 +49,8 @@ jobs:
                   INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "VELORA needs permission to save photos."
                   INFOPLIST_KEY_UILaunchScreen_Generation: YES
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-                  MARKETING_VERSION: "0.1"
-                  CURRENT_PROJECT_VERSION: "1"
+                  MARKETING_VERSION: "1.0"
+                  CURRENT_PROJECT_VERSION: "10"
                   TARGETED_DEVICE_FAMILY: "1"
                   SWIFT_VERSION: "5.0"
                   CODE_SIGNING_ALLOWED: NO
@@ -73,8 +73,12 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/VELORA.app Payload/
           zip -qr VELORA.ipa Payload
+          unzip -tq VELORA.ipa
+          plutil -lint Payload/VELORA.app/Info.plist
+          test -s Payload/VELORA.app/VELORA
+          file Payload/VELORA.app/VELORA
       - name: Upload VELORA IPA
         uses: actions/upload-artifact@v4
         with:
-          name: VELORA-iOS
+          name: VELORA-iOS-1.0
           path: VELORA.ipa
