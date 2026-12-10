@@ -1,0 +1,77 @@
+
+name: Build VELORA iOS
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Download source code
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Create iOS project
+        run: |
+          mkdir -p Sources
+          cp VeloraApp.swift Sources/
+
+          cat > project.yml <<'EOF'
+          name: VELORA
+          options:
+            deploymentTarget:
+              iOS: "17.0"
+          targets:
+            VELORA:
+              type: application
+              platform: iOS
+              sources:
+                - Sources
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.velora.native
+                  GENERATE_INFOPLIST_FILE: YES
+                  INFOPLIST_KEY_CFBundleDisplayName: VELORA
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  MARKETING_VERSION: "0.1"
+                  CURRENT_PROJECT_VERSION: "1"
+                  TARGETED_DEVICE_FAMILY: "1"
+                  SWIFT_VERSION: "5.0"
+                  CODE_SIGNING_ALLOWED: NO
+          EOF
+
+          xcodegen generate
+
+      - name: Build VELORA
+        run: |
+          xcodebuild \
+            -project VELORA.xcodeproj \
+            -scheme VELORA \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Create IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/VELORA.app Payload/
+          zip -qr VELORA.ipa Payload
+
+      - name: Upload VELORA IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: VELORA-iOS
+          path: VELORA.ipa
