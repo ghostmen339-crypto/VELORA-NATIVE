@@ -1,30 +1,34 @@
-
 name: Build VELORA iOS
-
 on:
   workflow_dispatch:
   push:
     branches: [main]
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: macos-15
-
     steps:
       - name: Download source code
         uses: actions/checkout@v4
-
       - name: Install XcodeGen
         run: brew install xcodegen
-
       - name: Create iOS project
         run: |
-          mkdir -p Sources
+          mkdir -p Sources/Assets.xcassets/AppIcon.appiconset
           cp VeloraApp.swift Sources/
-
+          cp AppIcon.png Sources/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          cat > Sources/Assets.xcassets/Contents.json <<'EOF'
+          {"info":{"author":"xcode","version":1}}
+          EOF
+          cat > Sources/Assets.xcassets/AppIcon.appiconset/Contents.json <<'EOF'
+          {
+            "images": [
+              {"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}
+            ],
+            "info": {"author":"xcode","version":1}
+          }
+          EOF
           cat > project.yml <<'EOF'
           name: VELORA
           options:
@@ -44,15 +48,14 @@ jobs:
                   INFOPLIST_KEY_NSCameraUsageDescription: "VELORA needs camera access to take photos."
                   INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: "VELORA needs permission to save photos."
                   INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
                   MARKETING_VERSION: "0.1"
                   CURRENT_PROJECT_VERSION: "1"
                   TARGETED_DEVICE_FAMILY: "1"
                   SWIFT_VERSION: "5.0"
                   CODE_SIGNING_ALLOWED: NO
           EOF
-
           xcodegen generate
-
       - name: Build VELORA
         run: |
           xcodebuild \
@@ -65,13 +68,11 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build
-
       - name: Create IPA
         run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/VELORA.app Payload/
           zip -qr VELORA.ipa Payload
-
       - name: Upload VELORA IPA
         uses: actions/upload-artifact@v4
         with:
